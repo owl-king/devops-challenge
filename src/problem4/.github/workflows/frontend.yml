@@ -1,0 +1,224 @@
+name: Frontend CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Deploy the selected commit or restore an earlier artifact
+        required: true
+        default: deploy
+        type: choice
+        options:
+          - deploy
+          - rollback
+      artifact_run_id:
+        description: Workflow run ID containing frontend-dist; required for rollback
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "22"
+  BUILD_ARTIFACT: frontend-dist
+
+jobs:
+  validate:
+    name: Test, build, and scan
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.operation != 'rollback' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Review dependency changes
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+
+      - name: Start CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Test
+        run: npm test
+
+      - name: Build static files
+        run: npm run build
+
+      - name: Finish CodeQL scan
+        uses: github/codeql-action/analyze@v3
+
+      - name: Scan repository for secrets
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: secret
+          skip-dirs: node_modules,dist
+          format: table
+          output: trivy-secrets.txt
+          exit-code: "1"
+
+      - name: Scan build output for secrets
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: dist
+          scanners: secret
+          format: table
+          output: trivy-dist.txt
+          exit-code: "1"
+
+      - name: Save scan reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-scan-reports-${{ github.run_id }}
+          path: trivy-*.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Save tested build
+        if: ${{ github.event_name != 'pull_request' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BUILD_ARTIFACT }}
+          path: dist
+          if-no-files-found: error
+          retention-days: 30
+
+  deploy:
+    name: Deploy or roll back production
+    needs: validate
+    if: >-
+      ${{ always() && github.event_name != 'pull_request' &&
+          (needs.validate.result == 'success' ||
+           (github.event_name == 'workflow_dispatch' && inputs.operation == 'rollback')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: production
+    concurrency:
+      group: frontend-production
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      FRONTEND_BUCKET: ${{ vars.FRONTEND_BUCKET }}
+      CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+      FRONTEND_URL: ${{ vars.FRONTEND_URL }}
+
+    steps:
+      - name: Validate production configuration
+        run: |
+          set -euo pipefail
+          test -n "${AWS_REGION}"
+          test -n "${FRONTEND_BUCKET}"
+          test -n "${CLOUDFRONT_DISTRIBUTION_ID}"
+          test -n "${FRONTEND_URL}"
+
+      - name: Validate rollback input
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'rollback' }}
+        env:
+          ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}
+        run: |
+          if [[ ! "${ARTIFACT_RUN_ID}" =~ ^[0-9]+$ ]]; then
+            echo "artifact_run_id must be a GitHub Actions run ID" >&2
+            exit 1
+          fi
+
+      - name: Download current build
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.operation == 'deploy' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.BUILD_ARTIFACT }}
+          path: dist
+
+      - name: Download rollback build
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'rollback' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.BUILD_ARTIFACT }}
+          path: dist
+          run-id: ${{ inputs.artifact_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Check build artifact
+        run: test -f dist/index.html
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: frontend-${{ github.run_id }}
+
+      - name: Upload static files to S3
+        run: |
+          set -euo pipefail
+
+          aws s3 sync dist "s3://${FRONTEND_BUCKET}" \
+            --exclude '*' --include 'assets/*' \
+            --cache-control 'public,max-age=31536000,immutable' \
+            --only-show-errors
+
+          aws s3 sync dist "s3://${FRONTEND_BUCKET}" \
+            --exclude 'assets/*' --exclude 'index.html' \
+            --cache-control 'no-cache' \
+            --only-show-errors
+
+          aws s3 cp dist/index.html "s3://${FRONTEND_BUCKET}/index.html" \
+            --content-type 'text/html; charset=utf-8' \
+            --cache-control 'no-cache,no-store,must-revalidate' \
+            --only-show-errors
+
+      - name: Invalidate CloudFront entry files
+        id: invalidate
+        run: |
+          set -euo pipefail
+          invalidation_id="$(aws cloudfront create-invalidation \
+            --distribution-id "${CLOUDFRONT_DISTRIBUTION_ID}" \
+            --paths '/' '/index.html' \
+            --query 'Invalidation.Id' \
+            --output text)"
+          aws cloudfront wait invalidation-completed \
+            --distribution-id "${CLOUDFRONT_DISTRIBUTION_ID}" \
+            --id "${invalidation_id}"
+
+      - name: Check public URL
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error \
+            --retry 5 --retry-delay 5 --retry-all-errors \
+            --connect-timeout 5 --max-time 15 \
+            "${FRONTEND_URL}" >/dev/null
